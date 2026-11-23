@@ -80,6 +80,12 @@ pub enum Error {
         /// Invalid virtual target.
         path: PathBuf,
     },
+    /// An explicit file grant must use an absolute, normalized path.
+    #[error("filesystem.grants target {} must be an absolute, normalized file path", path.display())]
+    InvalidGrantTarget {
+        /// Invalid grant target.
+        path: PathBuf,
+    },
     /// Cwd directory could not be read while discovering protected paths.
     #[error("failed to read {}: {source}", cwd.display())]
     ReadDir {
@@ -195,6 +201,16 @@ pub struct FilesystemPolicy {
     deny: Vec<String>,
     writable: Vec<String>,
     virtual_files: BTreeMap<PathBuf, String>,
+    grants: BTreeMap<PathBuf, FileGrant>,
+}
+
+/// Access granted to a single regular file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileGrant {
+    /// Read access only, even under a writable directory.
+    Read,
+    /// Read and write access.
+    Write,
 }
 
 impl FilesystemPolicy {
@@ -209,13 +225,24 @@ impl FilesystemPolicy {
             deny,
             writable,
             virtual_files,
+            grants: BTreeMap::new(),
         }
+    }
+
+    /// Set literal, per-file exceptions to the deny and writable patterns.
+    #[must_use]
+    pub fn with_grants(mut self, grants: BTreeMap<PathBuf, FileGrant>) -> Self {
+        self.grants = grants;
+        self
     }
 
     /// Return true when no filesystem controls are configured.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.deny.is_empty() && self.writable.is_empty() && self.virtual_files.is_empty()
+        self.deny.is_empty()
+            && self.writable.is_empty()
+            && self.virtual_files.is_empty()
+            && self.grants.is_empty()
     }
 
     /// Deny matcher pattern lines.
@@ -245,6 +272,7 @@ pub struct MaterializedFilesystemPolicy {
     protected_targets: BTreeSet<PathBuf>,
     readable_targets: BTreeSet<PathBuf>,
     missing_deny_guards: BTreeSet<PathBuf>,
+    grants: BTreeMap<PathBuf, FileGrant>,
 }
 
 impl MaterializedFilesystemPolicy {
@@ -263,6 +291,7 @@ impl MaterializedFilesystemPolicy {
             protected_targets,
             readable_targets: BTreeSet::new(),
             missing_deny_guards: BTreeSet::new(),
+            grants: BTreeMap::new(),
         }
     }
 
@@ -275,6 +304,7 @@ impl MaterializedFilesystemPolicy {
             protected_targets: BTreeSet::new(),
             readable_targets: BTreeSet::new(),
             missing_deny_guards: BTreeSet::new(),
+            grants: BTreeMap::new(),
         }
     }
 
@@ -306,6 +336,12 @@ impl MaterializedFilesystemPolicy {
     #[must_use]
     pub fn missing_deny_guards(&self) -> &BTreeSet<PathBuf> {
         &self.missing_deny_guards
+    }
+
+    /// Existing regular files with an explicit grant.
+    #[must_use]
+    pub fn grants(&self) -> &BTreeMap<PathBuf, FileGrant> {
+        &self.grants
     }
 
     /// Decompose into owned target sets.
@@ -438,11 +474,24 @@ impl<'a> FilesystemPolicyMaterializer<'a> {
             &deny_literal_patterns,
             &writable_literal_patterns,
         );
-        let readable_targets =
+        let mut readable_targets =
             self.readable_targets(&deny_targets, &deny_literal_patterns, &writable_targets)?;
-        self.prune_redundant_deny_targets(&mut deny_targets);
-
         let protected_targets = self.protected_control_targets(&writable, &deny)?;
+        let grants = self.existing_file_grants(&protected_targets)?;
+        for (path, mode) in &grants {
+            deny_targets.remove(path);
+            match mode {
+                FileGrant::Read => {
+                    writable_targets.remove(path);
+                    readable_targets.insert(path.clone());
+                }
+                FileGrant::Write => {
+                    readable_targets.remove(path);
+                    writable_targets.insert(path.clone());
+                }
+            }
+        }
+        self.prune_redundant_deny_targets(&mut deny_targets);
 
         let missing_deny_guards = self.missing_deny_guards(&classified_deny, &writable_targets);
 
@@ -452,7 +501,43 @@ impl<'a> FilesystemPolicyMaterializer<'a> {
             protected_targets,
             readable_targets,
             missing_deny_guards,
+            grants,
         })
+    }
+
+    fn existing_file_grants(
+        &self,
+        protected: &BTreeSet<PathBuf>,
+    ) -> Result<BTreeMap<PathBuf, FileGrant>> {
+        let mut grants = BTreeMap::new();
+        for (path, mode) in &self.policy.grants {
+            validate_grant_target(path)?;
+            if protected.iter().any(|root| path.starts_with(root))
+                || self.policy.virtual_files().contains_key(path)
+            {
+                continue;
+            }
+            let metadata = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(Error::IndeterminatePath {
+                        path: path.clone(),
+                        source,
+                    });
+                }
+            };
+            // Grants never follow links or become directory grants if an entry changes.
+            if metadata.is_file()
+                && path
+                    .canonicalize()
+                    .as_ref()
+                    .is_ok_and(|target| target == path)
+            {
+                grants.insert(path.clone(), *mode);
+            }
+        }
+        Ok(grants)
     }
 
     fn patterns_with_readable_fragment(&self, patterns: &[String], fragment: &str) -> Vec<String> {
@@ -806,6 +891,22 @@ pub fn validate_filesystem_policy(policy: &FilesystemPolicy) -> Result<()> {
                 path: path.to_path_buf(),
             });
         }
+    }
+    for path in policy.grants.keys() {
+        validate_grant_target(path)?;
+    }
+    Ok(())
+}
+
+fn validate_grant_target(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+    {
+        return Err(Error::InvalidGrantTarget { path: path.into() });
     }
     Ok(())
 }

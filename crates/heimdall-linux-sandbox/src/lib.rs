@@ -6,6 +6,8 @@ mod plan;
 mod policy;
 mod virtual_files;
 
+#[cfg(target_os = "linux")]
+pub use landlock::restrict_fs_from_grant_file;
 pub use landlock::{
     LandlockSupport, LandlockUnavailableReason, probe_support, restrict_fs_read_universe,
 };

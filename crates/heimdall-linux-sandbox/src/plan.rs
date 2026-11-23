@@ -2,13 +2,16 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use std::sync::OnceLock;
 
-use crate::landlock::{LandlockSupport, probe_support};
+use heimdall_sandbox_policy::FileGrant;
+
+use crate::landlock::{LandlockSupport, probe_support, write_read_grants};
 use crate::launcher::BubblewrapLauncher;
 use crate::policy::{
     AgentPolicy, FilesystemPolicy, FilesystemPolicyMaterializer, MaterializedFilesystemPolicy,
@@ -108,6 +111,9 @@ fn extract_mount_destinations(args: &[OsString]) -> Vec<(PathBuf, bool)> {
             skip_next_value = false;
             continue;
         }
+        if raw == "--" {
+            break;
+        }
         if TWO_VALUE_REAL_FLAGS.contains(&raw.as_str()) {
             index += 1;
             if let Some(destination) = args.get(index) {
@@ -163,6 +169,15 @@ fn expand_read_universe(
     let blocked: BTreeSet<PathBuf> = denied.iter().chain(protected.iter()).cloned().collect();
     let mut universe = BTreeSet::new();
     let mut traverse: BTreeSet<PathBuf> = BTreeSet::new();
+    let real_seeds: BTreeSet<&Path> = mounts
+        .iter()
+        .filter(|(_, is_real)| *is_real)
+        .map(|(path, _)| path.as_path())
+        .collect();
+    let tmp = Path::new("/tmp");
+    // A real bind at /tmp replaces the private tmpfs. Otherwise only explicit
+    // mounts inside it expose host entries.
+    let private_tmp = mounts.iter().any(|(path, _)| path == tmp) && !real_seeds.contains(tmp);
 
     fn insert_visible(out: &mut BTreeSet<PathBuf>, path: &Path, blocked: &BTreeSet<PathBuf>) {
         if deepest_blocked_covering(path, blocked).is_none() {
@@ -175,6 +190,14 @@ fn expand_read_universe(
         let Some(directory) = boundary.parent() else {
             continue;
         };
+        if private_tmp
+            && directory.starts_with(tmp)
+            && !real_seeds
+                .iter()
+                .any(|seed| seed.starts_with(tmp) && directory.starts_with(seed))
+        {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };
@@ -189,12 +212,6 @@ fn expand_read_universe(
             grant_corridor(&mut universe, &mut traverse, target, &blocked);
         }
     }
-
-    let real_seeds: BTreeSet<PathBuf> = mounts
-        .iter()
-        .filter(|(_, is_real)| *is_real)
-        .map(|(path, _)| path.clone())
-        .collect();
 
     // Ancestors of every mount stay traversable at minimum; those that mirror REAL
     // host trees additionally become fully readable when uncovered.
@@ -214,14 +231,22 @@ fn expand_read_universe(
         }
     }
 
-    for seed in &real_seeds {
+    if private_tmp && deepest_blocked_covering(tmp, &blocked).is_none() {
+        if blocked.iter().any(|boundary| boundary.starts_with(tmp)) {
+            traverse.insert(tmp.to_path_buf());
+        } else {
+            universe.insert(tmp.to_path_buf());
+        }
+    }
+
+    for seed in real_seeds {
         // A spanning seed stays OUT of readable grants (its real contents would be
         // exposed), but it must remain resolvable: payloads resolve relative working
         // directories and cross mounts THROUGH it, so it becomes execute-only.
         if deepest_blocked_covering(seed, &blocked).is_none() {
             if blocked.iter().any(|boundary| boundary.starts_with(seed)) {
                 traverse.insert(seed.to_path_buf());
-                grant_spanning_tree(&mut universe, seed, &blocked);
+                grant_spanning_tree(&mut universe, seed, &blocked, private_tmp.then_some(tmp));
             } else {
                 insert_visible(&mut universe, seed, &blocked);
             }
@@ -235,17 +260,24 @@ fn expand_read_universe(
 ///
 /// Called only when `tree` is uncovered but contains boundaries deeper down; the
 /// walk stops at each boundary, so denied contents neither resolve nor enumerate.
-fn grant_spanning_tree(out: &mut BTreeSet<PathBuf>, tree: &Path, blocked: &BTreeSet<PathBuf>) {
+fn grant_spanning_tree(
+    out: &mut BTreeSet<PathBuf>,
+    tree: &Path,
+    blocked: &BTreeSet<PathBuf>,
+    private_tmp: Option<&Path>,
+) {
     let Ok(entries) = std::fs::read_dir(tree) else {
         return;
     };
     for entry in entries.flatten() {
         let child = entry.path();
-        if deepest_blocked_covering(&child, blocked).is_some() {
+        if private_tmp == Some(child.as_path())
+            || deepest_blocked_covering(&child, blocked).is_some()
+        {
             continue;
         }
         if blocked.iter().any(|boundary| boundary.starts_with(&child)) {
-            grant_spanning_tree(out, &child, blocked);
+            grant_spanning_tree(out, &child, blocked, private_tmp);
         } else {
             out.insert(child);
         }
@@ -496,82 +528,103 @@ impl PreparedBubblewrap<'_> {
                         .map(|canonical| canonical != *target)
                         .unwrap_or(false)
                 });
-            if has_denials && aliased {
+            // Mask the rest of a reopened directory so a writable ancestor
+            // cannot make unapproved siblings writable through the read-only
+            // Landlock layer.
+            let grant_reopens_denied_directory = self.materialized.grants().keys().any(|path| {
+                self.materialized
+                    .deny_targets()
+                    .iter()
+                    .any(|denied| path.starts_with(denied))
+            });
+            if has_denials && (aliased || grant_reopens_denied_directory) {
                 DenyEnforcement::MaskMounts
             } else {
                 resolve_deny_enforcement(has_denials)
             }
         });
-        let (read_grants, read_traverse) = self.compute_read_grants(enforcement)?;
-        let args = BubblewrapArgBuilder::new(
+        let landlock_grants = self.prepare_landlock_grants(enforcement)?;
+        let (args, skipped_writable) = BubblewrapArgBuilder::new(
             &self.request,
             &self.materialized,
             &self.resources,
             &self.launcher,
             enforcement,
-            read_grants.as_slice(),
-            read_traverse.as_slice(),
+            landlock_grants.as_ref(),
         )
         .build()?;
+        // Printed here, not in the builder: Landlock planning builds the args twice.
+        for path in &skipped_writable {
+            eprintln!(
+                "heimdall-sandbox: writable path {} has no existing host target; skipping its mount",
+                path.display()
+            );
+        }
 
         Ok(BubblewrapPlan {
             bwrap: self.launcher.path,
             args,
             resources: self.resources,
+            _landlock_grants: landlock_grants,
             missing_deny_guards: self.materialized.missing_deny_guards().clone(),
         })
     }
 }
 
 impl PreparedBubblewrap<'_> {
-    /// Compute granted read trees plus traversal-only ancestors, empty under masking.
-    fn compute_read_grants(
+    /// Prepare the grant file only when Landlock will enforce reads.
+    fn prepare_landlock_grants(
         &self,
         enforcement: DenyEnforcement,
-    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    ) -> Result<Option<VirtualDataFile>> {
         if enforcement != DenyEnforcement::LandlockReadRejection {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(None);
         }
 
-        let staged_args = BubblewrapArgBuilder::new(
+        let (staged_args, _) = BubblewrapArgBuilder::new(
             &self.request,
             &self.materialized,
             &self.resources,
             &self.launcher,
             enforcement,
-            &[],
-            &[],
+            None,
         )
         .build()?;
         let mut mounts = extract_mount_destinations(&staged_args);
-        // Synthetic sandbox roots payloads touch at runtime: stdio-null opens
-        // /dev/null and proc-aware tools stat /proc; the namespace tmpfs
-        // instances are what gets ruled here, never host content.
+        // Runtime devices and proc entries need read grants. /tmp is already
+        // included as a synthetic mount unless backed by an explicit bind.
         mounts.push((PathBuf::from("/dev"), true));
         mounts.push((PathBuf::from("/proc"), true));
-        mounts.push((PathBuf::from("/tmp"), true));
         let restored: BTreeSet<PathBuf> = self
             .materialized
             .readable_targets()
             .union(self.materialized.writable_targets())
             .cloned()
             .collect();
-        let universe = expand_read_universe(
+        let (readable, traverse_only) = expand_read_universe(
             &mounts,
             self.materialized.deny_targets(),
             self.materialized.protected_targets(),
             &restored,
         );
 
-        if universe.0.is_empty() {
+        if readable.is_empty() {
             return Err(Error::sandbox_misconfiguration(
                 "landlock enforcement requires a non-empty read-grant universe",
             ));
         }
-        Ok((
-            universe.0.into_iter().collect(),
-            universe.1.into_iter().collect(),
-        ))
+        // Pick a top-level path that doesn't collide with a mount already in
+        // the plan. This also keeps the file outside writable trees.
+        let sandbox_path = (0..=mounts.len())
+            .map(|index| PathBuf::from(format!("/.heimdall-landlock-{index}")))
+            .find(|path| !mounts.iter().any(|(mount, _)| mount.starts_with(path)))
+            .ok_or_else(|| {
+                Error::sandbox_misconfiguration("no mountpoint for the Landlock grant file")
+            })?;
+        VirtualDataFile::write(sandbox_path, self.resources.virtual_files().len(), |file| {
+            write_read_grants(file, &readable, &traverse_only)
+        })
+        .map(Some)
     }
 }
 
@@ -580,6 +633,8 @@ pub struct BubblewrapPlan {
     bwrap: PathBuf,
     args: Vec<OsString>,
     resources: BubblewrapResources,
+    // Keep the data fd open until bubblewrap has consumed it.
+    _landlock_grants: Option<VirtualDataFile>,
     missing_deny_guards: BTreeSet<PathBuf>,
 }
 
@@ -783,9 +838,9 @@ struct BubblewrapArgBuilder<'a> {
     resources: &'a BubblewrapResources,
     launcher: &'a BubblewrapLauncher,
     enforcement: DenyEnforcement,
-    read_grants: &'a [PathBuf],
-    read_traverse: &'a [PathBuf],
+    landlock_grants: Option<&'a VirtualDataFile>,
     args: Vec<OsString>,
+    skipped_writable: BTreeSet<PathBuf>,
 }
 
 impl<'a> BubblewrapArgBuilder<'a> {
@@ -795,8 +850,7 @@ impl<'a> BubblewrapArgBuilder<'a> {
         resources: &'a BubblewrapResources,
         launcher: &'a BubblewrapLauncher,
         enforcement: DenyEnforcement,
-        read_grants: &'a [PathBuf],
-        read_traverse: &'a [PathBuf],
+        landlock_grants: Option<&'a VirtualDataFile>,
     ) -> Self {
         Self {
             request,
@@ -804,19 +858,19 @@ impl<'a> BubblewrapArgBuilder<'a> {
             resources,
             launcher,
             enforcement,
-            read_grants,
-            read_traverse,
+            landlock_grants,
             args: Vec::new(),
+            skipped_writable: BTreeSet::new(),
         }
     }
 
-    fn build(mut self) -> Result<Vec<OsString>> {
+    fn build(mut self) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
         self.validate_required_startup_paths()?;
         self.add_namespaces();
         self.add_readonly_base_filesystem()?;
         self.add_policy_mounts()?;
         self.add_inner_reentry()?;
-        Ok(self.args)
+        Ok((self.args, self.skipped_writable))
     }
 
     fn validate_required_startup_paths(&self) -> Result<()> {
@@ -878,11 +932,20 @@ impl<'a> BubblewrapArgBuilder<'a> {
         let empty_dir = self.resources.empty_dir();
         let agent_runtime_paths = Self::agent_runtime_paths(self.request.agent_policy)?;
         let mut mounts = Vec::new();
-        mounts.extend(
+        let mut writable_mounts: BTreeSet<&Path> =
             outermost_targets(self.materialized.writable_targets())
                 .into_iter()
-                .map(PolicyMount::writable),
+                .collect();
+        // A file grant must survive an intervening deny mask, even if a broader
+        // writable bind already covers the file's host path.
+        writable_mounts.extend(
+            self.materialized
+                .grants()
+                .iter()
+                .filter(|(_, mode)| **mode == FileGrant::Write)
+                .map(|(path, _)| path.as_path()),
         );
+        mounts.extend(writable_mounts.into_iter().map(PolicyMount::writable));
         mounts.extend(
             self.materialized
                 .readable_targets()
@@ -993,7 +1056,11 @@ impl<'a> BubblewrapArgBuilder<'a> {
     fn add_policy_mount(&mut self, mount: PolicyMount<'_>) -> Result<()> {
         match mount.kind {
             PolicyMountKind::Writable => {
-                let destination = bubblewrap_mount_destination(mount.destination)?;
+                let Some(destination) = bubblewrap_mount_destination(mount.destination)? else {
+                    self.skipped_writable
+                        .insert(mount.destination.to_path_buf());
+                    return Ok(());
+                };
                 if is_device_node(mount.source) {
                     self.dev_bind(mount.source, &destination);
                 } else {
@@ -1001,16 +1068,18 @@ impl<'a> BubblewrapArgBuilder<'a> {
                 }
             }
             PolicyMountKind::Readable | PolicyMountKind::AgentReadable => {
-                let destination = bubblewrap_mount_destination(mount.destination)?;
+                let Some(destination) = bubblewrap_mount_destination(mount.destination)? else {
+                    return Ok(());
+                };
                 self.ro_bind(mount.source, &destination);
             }
             PolicyMountKind::VirtualFile { fd } => {
-                self.args.push("--ro-bind-data".into());
-                self.args.push(fd.to_string().into());
-                self.args.push(mount.destination.as_os_str().to_os_string());
+                self.ro_bind_data(fd, mount.destination);
             }
             PolicyMountKind::Deny | PolicyMountKind::Protected => {
-                let destination = bubblewrap_mount_destination(mount.destination)?;
+                let Some(destination) = bubblewrap_mount_destination(mount.destination)? else {
+                    return Ok(());
+                };
                 self.ro_bind(mount.source, &destination);
             }
             PolicyMountKind::MissingDenyGuard => {
@@ -1054,6 +1123,12 @@ impl<'a> BubblewrapArgBuilder<'a> {
         }
     }
 
+    fn ro_bind_data(&mut self, fd: i32, destination: &Path) {
+        self.args.push("--ro-bind-data".into());
+        self.args.push(fd.to_string().into());
+        self.args.push(destination.as_os_str().to_os_string());
+    }
+
     fn add_inner_reentry(&mut self) -> Result<()> {
         let current_exe = std::env::current_exe().map_err(|error| {
             Error::sandbox_misconfiguration(format!(
@@ -1073,6 +1148,9 @@ impl<'a> BubblewrapArgBuilder<'a> {
         self.args.push("--setenv".into());
         self.args.push("LD_LIBRARY_PATH".into());
         self.args.push("/".into());
+        if let Some(grants) = self.landlock_grants {
+            self.ro_bind_data(grants.fd(), &grants.sandbox_path);
+        }
         self.args.push("--chdir".into());
         self.args.push(self.request.cwd.as_os_str().to_os_string());
         if self.launcher.supports_argv0 {
@@ -1086,15 +1164,10 @@ impl<'a> BubblewrapArgBuilder<'a> {
         self.args.push(self.request.cwd.as_os_str().to_os_string());
         self.args.push("--stdio".into());
         self.args.push(self.request.stdio_policy.into());
-        // Landlock grants ride the inner re-entry argv: bwrap only accepts its own
-        // options before the namespace terminator.
-        for grant in self.read_grants {
-            self.args.push("--read-grant".into());
-            self.args.push(grant.as_os_str().to_os_string());
-        }
-        for directory in self.read_traverse {
-            self.args.push("--read-traverse".into());
-            self.args.push(directory.as_os_str().to_os_string());
+        if let Some(grants) = self.landlock_grants {
+            self.args.push("--landlock-grants".into());
+            self.args
+                .push(grants.sandbox_path.as_os_str().to_os_string());
         }
         self.args.push("--".into());
         self.args
@@ -1387,11 +1460,11 @@ fn is_device_node(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn bubblewrap_mount_destination(path: &Path) -> Result<PathBuf> {
+fn bubblewrap_mount_destination(path: &Path) -> Result<Option<PathBuf>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(path.to_path_buf());
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
         }
         Err(error) => {
             return Err(Error::sandbox_misconfiguration(format!(
@@ -1401,14 +1474,19 @@ fn bubblewrap_mount_destination(path: &Path) -> Result<PathBuf> {
         }
     };
     if !metadata.file_type().is_symlink() {
-        return Ok(path.to_path_buf());
+        return Ok(Some(path.to_path_buf()));
     }
-    path.canonicalize().map_err(|error| {
-        Error::sandbox_misconfiguration(format!(
+    match path.canonicalize() {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A dangling link has no host object to bind, so skip like a missing host path.
+            Ok(None)
+        }
+        Err(error) => Err(Error::sandbox_misconfiguration(format!(
             "failed to resolve symlink bubblewrap mount destination {}: {error}",
             path.display()
-        ))
-    })
+        ))),
+    }
 }
 
 fn required_path_exists(path: &Path) -> Result<()> {
@@ -1772,6 +1850,63 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("test dir removed");
 
         assert_eq!(resolved, Some(expected));
+    }
+
+    #[test]
+    fn dangling_symlink_writable_destination_skips_mount() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "heimdall-bwrap-dangling-link-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time moves forward")
+                .as_nanos()
+        ));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).expect("work dir created");
+        let link = work.join("docker.sock");
+        symlink(root.join("absent.sock"), &link).expect("dangling symlink created");
+
+        let request = BubblewrapRequest {
+            cwd: &work,
+            argv: &["true".into()],
+            network_mode: NetworkMode::Host,
+            stdio_policy: "inherit",
+            filesystem_policy: &FilesystemPolicy::default(),
+            proc_mode: ProcMode::Default,
+            agent_policy: AgentPolicy::default(),
+        };
+        let materialized = MaterializedFilesystemPolicy::new(
+            BTreeSet::new(),
+            BTreeSet::from([link.clone()]),
+            BTreeSet::new(),
+        );
+        let resources =
+            BubblewrapResources::prepare(&work, &materialized, &FilesystemPolicy::default())
+                .expect("resources prepare");
+        let launcher = BubblewrapLauncher {
+            path: existing_bwrap_path(),
+            supports_argv0: true,
+        };
+        let (args, skipped) = BubblewrapArgBuilder::new(
+            &request,
+            &materialized,
+            &resources,
+            &launcher,
+            DenyEnforcement::MaskMounts,
+            None,
+        )
+        .build()
+        .expect("args build despite dangling symlink");
+        std::fs::remove_dir_all(&root).expect("test dir removed");
+
+        assert!(
+            args.iter()
+                .all(|arg| !arg.to_string_lossy().contains("docker.sock"))
+        );
+        assert_eq!(skipped, BTreeSet::from([link]));
     }
 
     #[test]
@@ -2337,6 +2472,36 @@ mod tests {
     }
 
     #[test]
+    fn private_tmp_only_expands_host_trees_mounted_inside_it() {
+        let tmp = Path::new("/tmp");
+        let mounted = tmp.join(format!(
+            "heimdall-private-tmp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time moves forward")
+                .as_nanos()
+        ));
+        let host_only = mounted.with_extension("host-only");
+        let visible = mounted.join("visible");
+        let denied_child = mounted.join("denied");
+        fs::create_dir(&mounted).expect("mount source exists");
+        fs::write(&host_only, "").expect("host-only file exists");
+        for path in [&visible, &denied_child] {
+            fs::write(path, "").expect("mount source files exist");
+        }
+
+        let mounts = [(tmp.to_path_buf(), false), (mounted.clone(), true)];
+        let denied = BTreeSet::from([denied_child, mounted.with_extension("denied")]);
+        let (readable, traverse) =
+            expand_read_universe(&mounts, &denied, &BTreeSet::new(), &BTreeSet::new());
+        fs::remove_file(&host_only).expect("host-only file removed");
+        fs::remove_dir_all(&mounted).expect("mount source removed");
+
+        assert_eq!(readable, BTreeSet::from([visible]));
+        assert!(traverse.contains(tmp));
+    }
+
+    #[test]
     fn landlock_enforcement_drops_masks_and_plans_read_grants() {
         let root = std::env::temp_dir().join(format!(
             "heimdall-bwrap-landlock-{}",
@@ -2383,23 +2548,20 @@ mod tests {
                     && w[2] == denied.to_string_lossy()),
             "mask mounts are replaced by landlock grants"
         );
-        let grants: Vec<_> = args
+        let grant_files: Vec<_> = args
             .windows(2)
-            .filter_map(|w| {
-                (w[0] == "--read-grant" || w[0] == "--read-traverse")
-                    .then(|| w[1].to_string())
-                    .or(None)
-            })
+            .filter_map(|w| (w[0] == "--landlock-grants").then_some(w[1].as_ref()))
             .collect();
+        let [grant_file] = grant_files.as_slice() else {
+            panic!("one grant file is passed to the inner launcher");
+        };
         assert!(
-            !grants.is_empty(),
-            "landlock plans must carry read-grant roots"
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind-data" && w[2] == *grant_file)
         );
         assert!(
-            !grants
-                .iter()
-                .any(|grant| Path::new(grant.as_str()) == denied),
-            "denied paths never appear among grants"
+            args.iter()
+                .all(|arg| arg != "--read-grant" && arg != "--read-traverse")
         );
     }
 }

@@ -14,6 +14,15 @@
 //! empty-by-default universe, so callers enumerate the grant universe (see plan.rs)
 //! and this module applies it.
 
+use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::OsStr;
+#[cfg(any(target_os = "linux", test))]
+use std::io::BufRead;
+use std::io::{self, BufWriter, Write};
+use std::os::unix::ffi::OsStrExt;
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
@@ -70,6 +79,82 @@ pub fn probe_support() -> LandlockSupport {
 #[must_use]
 pub fn probe_support() -> LandlockSupport {
     LandlockSupport::Unavailable(LandlockUnavailableReason::UnsupportedKernel)
+}
+
+// Each record is a grant kind, a raw Unix path, and a NUL terminator.
+pub(crate) fn write_read_grants(
+    output: impl Write,
+    readable: &BTreeSet<PathBuf>,
+    traverse_only: &BTreeSet<PathBuf>,
+) -> io::Result<()> {
+    let mut output = BufWriter::new(output);
+    for (kind, paths) in [(b'R', readable), (b'T', traverse_only)] {
+        for path in paths {
+            output.write_all(&[kind])?;
+            output.write_all(path.as_os_str().as_bytes())?;
+            output.write_all(b"\0")?;
+        }
+    }
+    output.flush()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_grants(mut input: impl BufRead) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut readable = Vec::new();
+    let mut traverse_only = Vec::new();
+    let mut record = Vec::new();
+    while input.read_until(0, &mut record)? != 0 {
+        let [kind, path @ .., 0] = record.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete Landlock grant",
+            ));
+        };
+        let path = Path::new(OsStr::from_bytes(path));
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Landlock grant path is not absolute",
+            ));
+        }
+        match kind {
+            b'R' => readable.push(path.to_path_buf()),
+            b'T' => traverse_only.push(path.to_path_buf()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown Landlock grant kind",
+                ));
+            }
+        }
+        record.clear();
+    }
+    if readable.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Landlock grant file has no readable roots",
+        ));
+    }
+    Ok((readable, traverse_only))
+}
+
+/// Apply Landlock read restrictions from a grant file mounted inside the sandbox.
+///
+/// # Errors
+///
+/// Returns an I/O error if the grant file cannot be read or parsed, or the
+/// restrictions cannot be applied.
+#[cfg(target_os = "linux")]
+pub fn restrict_fs_from_grant_file(path: &Path) -> io::Result<()> {
+    let (mut readable, traverse_only) =
+        read_grants(io::BufReader::new(std::fs::File::open(path)?))?;
+    // Preserve command lookup through absolute PATH directories inside the namespace.
+    if let Some(paths) = std::env::var_os("PATH") {
+        readable.extend(std::env::split_paths(&paths).filter(|directory| directory.is_absolute()));
+        readable.sort_unstable();
+        readable.dedup();
+    }
+    restrict_fs_read_universe(&readable, &traverse_only)
 }
 
 /// Apply a Landlock ruleset granting the handled reads beneath each root.
@@ -215,6 +300,44 @@ fn add_rule(
 #[cfg(target_os = "linux")]
 fn io_error(message: String) -> std::io::Error {
     std::io::Error::other(message)
+}
+
+#[cfg(test)]
+mod grant_file_tests {
+    use super::*;
+
+    #[test]
+    fn grant_file_preserves_raw_paths_and_grant_kinds() {
+        let readable = PathBuf::from(OsStr::from_bytes(b"/readable/\xff\nfile"));
+        let traverse = PathBuf::from("/traverse");
+        let mut data = Vec::new();
+        write_read_grants(
+            &mut data,
+            &BTreeSet::from([readable.clone()]),
+            &BTreeSet::from([traverse.clone()]),
+        )
+        .expect("grants are written");
+        assert_eq!(
+            read_grants(data.as_slice()).expect("grants are read"),
+            (vec![readable], vec![traverse])
+        );
+    }
+
+    #[test]
+    fn grant_file_rejects_invalid_records_even_after_a_valid_grant() {
+        for data in [
+            b"R/valid\0T/truncated".as_slice(),
+            b"R/valid\0X/unknown\0",
+            b"R/valid\0Trelative\0",
+            b"T/traversal-only\0",
+            b"",
+        ] {
+            assert_eq!(
+                read_grants(data).expect_err("invalid grant file").kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 }
 
 /// Non-Linux hosts have no Landlock kernel support; enforcement is a no-op so the

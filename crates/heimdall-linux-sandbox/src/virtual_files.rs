@@ -84,6 +84,27 @@ pub(crate) struct VirtualDataFile {
 }
 
 impl VirtualDataFile {
+    pub(crate) fn write(
+        sandbox_path: PathBuf,
+        index: usize,
+        write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        let mut file = create_virtual_file_data(index)?;
+        write_contents(&mut file).map_err(|error| {
+            Error::sandbox_misconfiguration(format!(
+                "failed to write virtual file {}: {error}",
+                sandbox_path.display()
+            ))
+        })?;
+        file.seek(SeekFrom::Start(0)).map_err(|error| {
+            Error::sandbox_misconfiguration(format!(
+                "failed to rewind virtual file {}: {error}",
+                sandbox_path.display()
+            ))
+        })?;
+        Ok(Self { sandbox_path, file })
+    }
+
     pub(crate) fn fd(&self) -> i32 {
         self.file.as_raw_fd()
     }
@@ -99,20 +120,8 @@ impl VirtualDataFiles {
             .iter()
             .enumerate()
             .map(|(index, (sandbox_path, content))| {
-                let mut file = create_virtual_file_data(index)?;
-                file.write_all(content.as_bytes()).map_err(|error| {
-                    Error::sandbox_misconfiguration(format!(
-                        "failed to write virtual file: {error}"
-                    ))
-                })?;
-                file.seek(SeekFrom::Start(0)).map_err(|error| {
-                    Error::sandbox_misconfiguration(format!(
-                        "failed to rewind virtual file: {error}"
-                    ))
-                })?;
-                Ok(VirtualDataFile {
-                    sandbox_path: sandbox_path.clone(),
-                    file,
+                VirtualDataFile::write(sandbox_path.clone(), index, |file| {
+                    file.write_all(content.as_bytes())
                 })
             })
             .collect::<Result<Vec<_>>>()?;
