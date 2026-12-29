@@ -1,13 +1,13 @@
 //! macOS Seatbelt sandbox planning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use heimdall_sandbox_policy::{
-    AgentPolicy, ConcretePathState, FilesystemPolicy, FilesystemPolicyMaterializer,
+    AgentPolicy, ConcretePathState, FileGrant, FilesystemPolicy, FilesystemPolicyMaterializer,
     MaterializedFilesystemPolicy, NetworkMode, ProcMode, concrete_path_state,
 };
 use thiserror::Error as ThisError;
@@ -174,6 +174,7 @@ struct DecomposedTargets {
     protected_targets: BTreeSet<PathBuf>,
     readable_targets: BTreeSet<PathBuf>,
     missing_deny_guards: BTreeSet<PathBuf>,
+    grants: BTreeMap<PathBuf, FileGrant>,
 }
 
 struct SeatbeltPolicyBuilder<'a> {
@@ -188,6 +189,7 @@ impl<'a> SeatbeltPolicyBuilder<'a> {
     fn new(request: &'a SeatbeltRequest<'a>, materialized: MaterializedFilesystemPolicy) -> Self {
         let readable_targets = materialized.readable_targets().clone();
         let missing_deny_guards = materialized.missing_deny_guards().clone();
+        let grants = materialized.grants().clone();
         let (deny_targets, writable_targets, protected_targets) = materialized.into_parts();
         let targets = DecomposedTargets {
             deny_targets,
@@ -195,6 +197,7 @@ impl<'a> SeatbeltPolicyBuilder<'a> {
             protected_targets,
             readable_targets,
             missing_deny_guards,
+            grants,
         };
         let home_dir = dirs_home().and_then(|h| {
             let h = h.canonicalize().ok()?;
@@ -233,6 +236,7 @@ impl<'a> SeatbeltPolicyBuilder<'a> {
         text.push_str(&self.virtual_write_deny_policy());
         text.push_str(&heimdall_wildcard);
         text.push_str(&self.agent_socket_policy(agent_runtime_paths));
+        text.push_str(&self.read_only_grant_policy());
         text.push_str(&self.network_policy()?);
         Ok(SeatbeltPolicy {
             text,
@@ -248,7 +252,18 @@ impl<'a> SeatbeltPolicyBuilder<'a> {
         }
         let readable_targets = std::mem::take(&mut self.targets.readable_targets);
         for readable in readable_targets {
-            self.push_readable_root_policy(&mut policy, "READABLE_TARGET", &readable);
+            if !self.targets.grants.contains_key(&readable) {
+                self.push_readable_root_policy(&mut policy, "READABLE_TARGET", &readable);
+            }
+        }
+        let grants: Vec<_> = self.targets.grants.keys().cloned().collect();
+        for path in grants {
+            for alias in path_aliases(&path) {
+                let param = self.path_param("FILE_GRANT", &alias);
+                policy.push_str(&format!(
+                    "(allow file-read* (literal (param \"{param}\")))\n"
+                ));
+            }
         }
         for readable in &agent_runtime_paths.readable_dirs {
             self.push_readable_root_policy(&mut policy, "AGENT_READABLE", readable);
@@ -358,8 +373,29 @@ impl<'a> SeatbeltPolicyBuilder<'a> {
         for path in self.request.filesystem_policy.virtual_files().keys() {
             exclusions.extend(path_aliases(path));
         }
+        for (path, mode) in &self.targets.grants {
+            if *mode == FileGrant::Read {
+                exclusions.extend(path_aliases(path));
+            }
+        }
         Self::extend_agent_path_aliases(&mut exclusions, agent_runtime_paths);
         exclusions
+    }
+
+    fn read_only_grant_policy(&mut self) -> String {
+        let grants = std::mem::take(&mut self.targets.grants);
+        let mut rules = String::new();
+        for (path, mode) in grants {
+            if mode == FileGrant::Read {
+                for alias in path_aliases(&path) {
+                    let param = self.path_param("READ_ONLY_FILE_GRANT", &alias);
+                    rules.push_str(&format!(
+                        "(deny file-write* (literal (param \"{param}\")))\n"
+                    ));
+                }
+            }
+        }
+        rules
     }
 
     fn deny_policy(

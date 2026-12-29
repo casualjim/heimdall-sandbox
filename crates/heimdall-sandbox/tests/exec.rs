@@ -752,6 +752,47 @@ fn bubblewrap_denied_home_symlink_directory_does_not_block_startup() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn bubblewrap_dangling_home_symlink_writable_does_not_block_startup() {
+    use std::os::unix::fs::symlink;
+
+    if !bwrap_available() {
+        return;
+    }
+    let home = unique_home_dir("bwrap-dangling-home-symlink");
+    symlink(home.join("absent.sock"), home.join("docker.sock"))
+        .expect("dangling symlink is created");
+    std::fs::write(home.join("secret.txt"), "secret").expect("denied file is written");
+    let policy = serde_json::json!({
+        "cwd": home,
+        "command": [
+            "sh",
+            "-c",
+            "printf planned",
+        ],
+        "filesystem": {
+            "deny": [home.join("secret.txt").to_string_lossy()],
+            "writable": [home.join("docker.sock").to_string_lossy()],
+        },
+        "stdio": "piped",
+    })
+    .to_string();
+
+    let output = run_policy_with_home(&policy, &home);
+    std::fs::remove_dir_all(home).expect("home dir is removed");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "planned");
+    assert_eq!(
+        stderr.matches("heimdall-sandbox: writable path ").count(),
+        1,
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("docker.sock"), "stderr: {stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn bubblewrap_mixed_existing_and_missing_home_denies_are_enforced() {
     if !bwrap_available() {
         return;
@@ -1094,6 +1135,58 @@ fn writable_child_under_denied_parent_requires_writable_policy() {
     assert_eq!(written_contents.trim(), "edited");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn explicit_file_grants_preserve_write_mode_inside_a_denied_directory() {
+    if !sandbox_backend_available() {
+        return;
+    }
+    let cwd = unique_temp_dir("file-grants")
+        .canonicalize()
+        .expect("canonical test directory");
+    let group = cwd.join("notes");
+    std::fs::create_dir(&group).expect("notes directory");
+    for name in ["read.txt", "write.txt", "neighbor.txt"] {
+        std::fs::write(group.join(name), name).expect("fixture file");
+    }
+    let policy = serde_json::json!({
+        "cwd": cwd,
+        "command": ["sh", "-ec", concat!(
+            "test \"$(cat notes/read.txt)\" = read.txt; ",
+            "test \"$(cat notes/write.txt)\" = write.txt; ",
+            "! (printf changed > notes/read.txt); ",
+            "! (printf changed > notes/neighbor.txt); ",
+            "test -z \"$(cat notes/neighbor.txt 2>/dev/null || true)\"; ",
+            "printf changed > notes/write.txt; ",
+            "printf available > other.txt"
+        )],
+        "filesystem": {
+            "deny": ["notes"],
+            "writable": ["."],
+            "grants": {
+                (group.join("read.txt").display().to_string()): "read",
+                (group.join("write.txt").display().to_string()): "write"
+            }
+        },
+        "stdio": "piped"
+    });
+    let output = run_policy_with_home(&policy.to_string(), &cwd);
+    let read = std::fs::read_to_string(group.join("read.txt")).expect("read fixture");
+    let written = std::fs::read_to_string(group.join("write.txt")).expect("write fixture");
+    let neighbor = std::fs::read_to_string(group.join("neighbor.txt")).expect("neighbor fixture");
+    let other = std::fs::read_to_string(cwd.join("other.txt"));
+    std::fs::remove_dir_all(cwd).expect("remove test directory");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read, "read.txt");
+    assert_eq!(written, "changed");
+    assert_eq!(neighbor, "neighbor.txt");
+    assert_eq!(other.expect("writable worktree fixture"), "available");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn bubblewrap_denied_parent_allows_specific_writable_child() {
@@ -1244,6 +1337,37 @@ fn bubblewrap_deny_masks_env_files_and_supports_negation() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), ":example");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bubblewrap_launches_with_more_than_4500_landlock_read_grants() {
+    if !bwrap_available() {
+        return;
+    }
+    let cwd = unique_temp_dir("bwrap-many-landlock-grants");
+    for index in 0..4_501 {
+        std::fs::File::create(cwd.join(format!("visible-{index}"))).expect("file is created");
+    }
+    std::fs::write(cwd.join("visible-4500"), "visible").expect("file is written");
+    std::fs::write(cwd.join("secret"), "secret").expect("file is written");
+    let policy = serde_json::json!({
+        "cwd": cwd,
+        "command": ["sh", "-c", "printf '%s:' \"$(cat secret)\"; cat visible-4500"],
+        "filesystem": { "deny": ["secret"] },
+        "stdio": "piped",
+    })
+    .to_string();
+
+    let output = run_policy(&policy);
+    std::fs::remove_dir_all(cwd).expect("temp dir is removed");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b":visible");
 }
 
 #[cfg(target_os = "linux")]

@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use clap::ValueEnum;
 use heimdall_core::{
-    AgentPolicy, EnvPolicy, ExecRequest, FilesystemPolicy, NetworkMode, ProcMode, StdioPolicy,
+    AgentPolicy, EnvPolicy, ExecRequest, FileGrant, FilesystemPolicy, NetworkMode, ProcMode,
+    StdioPolicy,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -107,6 +108,26 @@ pub struct PolicyFilesystem {
     pub(crate) writable: Option<Vec<String>>,
     #[serde(rename = "virtual")]
     pub(crate) virtual_files: Option<BTreeMap<PathBuf, String>>,
+    pub(crate) grants: Option<BTreeMap<PathBuf, PolicyFileGrant>>,
+}
+
+/// Exact access to a regular file.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyFileGrant {
+    /// Read-only access.
+    Read,
+    /// Read and write access.
+    Write,
+}
+
+impl From<PolicyFileGrant> for FileGrant {
+    fn from(mode: PolicyFileGrant) -> Self {
+        match mode {
+            PolicyFileGrant::Read => Self::Read,
+            PolicyFileGrant::Write => Self::Write,
+        }
+    }
 }
 
 /// Environment variable policy in a [`PolicyDocument`].
@@ -263,11 +284,21 @@ pub(crate) fn filesystem_policy(
     let Some(filesystem) = filesystem else {
         return Ok(None);
     };
-    Ok(Some(FilesystemPolicy::new(
-        filesystem.deny.clone().unwrap_or_default(),
-        filesystem.writable.clone().unwrap_or_default(),
-        filesystem.virtual_files.clone().unwrap_or_default(),
-    )))
+    Ok(Some(
+        FilesystemPolicy::new(
+            filesystem.deny.clone().unwrap_or_default(),
+            filesystem.writable.clone().unwrap_or_default(),
+            filesystem.virtual_files.clone().unwrap_or_default(),
+        )
+        .with_grants(
+            filesystem
+                .grants
+                .iter()
+                .flatten()
+                .map(|(path, mode)| (path.clone(), (*mode).into()))
+                .collect(),
+        ),
+    ))
 }
 
 /// Convert an `ExecArgs` into a core `ExecRequest`.

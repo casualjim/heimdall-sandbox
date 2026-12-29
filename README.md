@@ -206,6 +206,7 @@ Integration tests that exercise real isolation require platform backends: `bwrap
 | `env.deny` | `string[]` | Environment variable blocklist. With no `env.allow`, policy uses blocklist mode. With `env.allow`, deny entries override allowed values at runtime. CLI `--allow-env` and `--deny-env` remain mutually exclusive. |
 | `filesystem.deny` | `string[]` | Gitignore-style patterns for paths to hide from the child. |
 | `filesystem.writable` | `string[]` | Patterns for paths the child may write to. |
+| `filesystem.grants` | `object` | Canonical absolute path → `"read"` or `"write"` for an existing regular file. Overrides the matched deny and writable rules at that file only. A read grant is read-only even under a writable directory. Control and virtual files are excluded. |
 | `filesystem.virtual` | `object` | Absolute path → content map. Linux exposes read-only virtual content; macOS Seatbelt write-denies matching targets without host mutation. |
 | `enabled` | `boolean` | Optional compatibility field. `true` is accepted; `false` is rejected fail-closed. |
 | `sshAgent` | `boolean` | When `true`, expose existing absolute `SSH_AUTH_SOCK` to an isolated child. |

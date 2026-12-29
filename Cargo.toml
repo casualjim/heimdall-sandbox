@@ -44,7 +44,7 @@ ignore = "0.4.25"
 landlock = "0.4.4"
 libc = "0.2.177"
 ndarray = "0.17.1"
-ort = { version = "=2.0.0-rc.12", features = ["copy-dylibs", "download-binaries", "ndarray"] }
+ort = { version = "=2.0.0-rc.15", features = ["copy-dylibs", "download-binaries", "ndarray"] }
 schemars = { version = "1.0", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
