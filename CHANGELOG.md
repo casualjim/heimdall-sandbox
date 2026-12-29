@@ -1,8 +1,18 @@
+## [0.3.1] - 2026-12-29
+
+### 🚀 Features
+
+- Add per-file sandbox grants and fix large Landlock plans (#28)
 ## [0.3.0] - 2026-11-04
 
 ### 🚀 Features
 
 - Add prompt-injection guard on shared model runtime (#27)
+
+### ⚙️ Miscellaneous Tasks
+
+- Update changelog for v0.3.0 [ci skip]
+- Release version 0.3.0
 ## [0.2.6] - 2026-09-07
 
 ### 🐛 Bug Fixes
