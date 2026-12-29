@@ -5,15 +5,15 @@ use std::fmt::Display;
 use std::path::Path;
 
 use ndarray::{Array2, ArrayD};
-use ort::execution_providers::CPUExecutionProvider;
+use ort::ep::CPU;
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-use ort::execution_providers::WebGPUExecutionProvider;
+use ort::ep::WebGPU;
 use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, ensure_ort_initialized};
+use crate::{Error, Result, ort_environment};
 
 /// ONNX inference thread pool size.
 const ONNX_INTRA_THREADS: usize = 4;
@@ -36,7 +36,7 @@ fn onnx_error(error: impl Display) -> Error {
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn configure_webgpu(builder: SessionBuilder) -> Result<SessionBuilder> {
     builder
-        .with_execution_providers([WebGPUExecutionProvider::default().build()])
+        .with_execution_providers([WebGPU::default().build()])
         .map_err(onnx_error)
 }
 
@@ -57,8 +57,7 @@ pub struct OnnxSession {
 impl OnnxSession {
     /// Load an ONNX model file with the selected execution provider.
     pub fn load(model_path: impl AsRef<Path>, provider: ExecutionProvider) -> Result<Self> {
-        ensure_ort_initialized()?;
-        let builder = Session::builder()
+        let builder = Session::builder(ort_environment()?)
             .map_err(onnx_error)?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(onnx_error)?
@@ -67,7 +66,7 @@ impl OnnxSession {
 
         let mut builder = match provider {
             ExecutionProvider::Cpu => builder
-                .with_execution_providers([CPUExecutionProvider::default().build()])
+                .with_execution_providers([CPU::default().build()])
                 .map_err(onnx_error)?,
             ExecutionProvider::WebGpu => configure_webgpu(builder)?,
         };

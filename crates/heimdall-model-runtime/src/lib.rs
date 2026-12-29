@@ -19,21 +19,21 @@ use thiserror::Error as ThisError;
 ///
 /// ONNX Runtime allows one environment per process, so every model crate loads
 /// sessions through this crate instead of initializing the environment itself.
-static ORT_INIT_RESULT: OnceLock<StdResult<(), String>> = OnceLock::new();
+static ORT_INIT_RESULT: OnceLock<StdResult<ort::environment::Environment, String>> =
+    OnceLock::new();
 
 #[small_ctor::ctor]
 unsafe fn init_onnx_runtime() {
     let result = ort::init()
         .with_name("heimdall-privacy-filter")
-        .commit()
-        .then_some(())
-        .ok_or_else(|| "ONNX Runtime environment was already initialized".to_string());
+        .build()
+        .map_err(|error| error.to_string());
     let _ = ORT_INIT_RESULT.set(result);
 }
 
-pub(crate) fn ensure_ort_initialized() -> Result<()> {
+pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment> {
     match ORT_INIT_RESULT.get() {
-        Some(Ok(())) => Ok(()),
+        Some(Ok(environment)) => Ok(environment),
         Some(Err(error)) => Err(Error::Onnx(error.clone())),
         None => Err(Error::Onnx(
             "ONNX Runtime initialization did not run".to_string(),
