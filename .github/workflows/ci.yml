@@ -51,3 +51,6 @@ jobs:
 
       - name: Test
         run: mise run --force test
+
+      - name: Build distribution binary
+        run: cargo build --locked --profile dist --target aarch64-apple-darwin --package heimdall-sandbox
