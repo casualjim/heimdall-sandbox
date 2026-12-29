@@ -58,7 +58,7 @@ impl OnnxSession {
     /// Load an ONNX model file with the selected execution provider.
     pub fn load(model_path: impl AsRef<Path>, provider: ExecutionProvider) -> Result<Self> {
         let builder = Session::builder(ort_environment()?)
-            .map_err(onnx_error)?
+            .map_err(|error| Error::Onnx(format!("creating session options: {error}")))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(onnx_error)?
             .with_intra_threads(ONNX_INTRA_THREADS)
@@ -74,7 +74,9 @@ impl OnnxSession {
             ExecutionProvider::WebGpu => configure_webgpu(builder)?,
         };
 
-        let session = builder.commit_from_file(model_path).map_err(onnx_error)?;
+        let session = builder
+            .commit_from_file(model_path)
+            .map_err(|error| Error::Onnx(format!("loading the model: {error}")))?;
         Ok(Self { session })
     }
 

@@ -21,23 +21,29 @@ use thiserror::Error as ThisError;
 /// sessions through this crate instead of initializing the environment itself.
 static ORT_INIT_RESULT: OnceLock<StdResult<ort::environment::Environment, String>> =
     OnceLock::new();
+static ORT_ENVIRONMENT_NAME: OnceLock<&str> = OnceLock::new();
 
 #[small_ctor::ctor]
 unsafe fn init_onnx_runtime() {
-    let result = ort::init()
-        .with_name("heimdall-privacy-filter")
-        .build()
-        .map_err(|error| error.to_string());
-    let _ = ORT_INIT_RESULT.set(result);
+    let _ = ORT_ENVIRONMENT_NAME.set("heimdall-privacy-filter");
 }
 
 pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment> {
-    match ORT_INIT_RESULT.get() {
-        Some(Ok(environment)) => Ok(environment),
-        Some(Err(error)) => Err(Error::Onnx(error.clone())),
-        None => Err(Error::Onnx(
+    let Some(&name) = ORT_ENVIRONMENT_NAME.get() else {
+        return Err(Error::Onnx(
             "ONNX Runtime initialization did not run".to_string(),
-        )),
+        ));
+    };
+    // As with ort's former EnvironmentBuilder::commit, the constructor only
+    // registers configuration. Native environment creation happens on first use.
+    match ORT_INIT_RESULT.get_or_init(|| {
+        ort::init()
+            .with_name(name)
+            .build()
+            .map_err(|error| format!("creating the environment: {error}"))
+    }) {
+        Ok(environment) => Ok(environment),
+        Err(error) => Err(Error::Onnx(error.clone())),
     }
 }
 
