@@ -1,8 +1,18 @@
+## [0.3.2] - 2026-12-29
+
+### 🐛 Bug Fixes
+
+- *(build)* Link the Apple compiler runtime in distribution builds (#29)
 ## [0.3.1] - 2026-12-29
 
 ### 🚀 Features
 
 - Add per-file sandbox grants and fix large Landlock plans (#28)
+
+### ⚙️ Miscellaneous Tasks
+
+- Update changelog for v0.3.1 [ci skip]
+- Release version 0.3.1
 ## [0.3.0] - 2026-11-04
 
 ### 🚀 Features
