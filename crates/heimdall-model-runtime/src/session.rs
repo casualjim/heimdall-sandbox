@@ -9,7 +9,7 @@ use ort::ep::CPU;
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 use ort::ep::WebGPU;
 use ort::session::Session;
-use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
 use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
 
@@ -65,8 +65,11 @@ impl OnnxSession {
             .map_err(onnx_error)?;
 
         let mut builder = match provider {
+            // Registering CPU sets its arena options but does not disable
+            // automatic selection (which can otherwise choose CoreML on macOS).
             ExecutionProvider::Cpu => builder
-                .with_execution_providers([CPU::default().build()])
+                .with_auto_device(AutoDevicePolicy::PreferCPU)
+                .and_then(|builder| builder.with_execution_providers([CPU::default().build()]))
                 .map_err(onnx_error)?,
             ExecutionProvider::WebGpu => configure_webgpu(builder)?,
         };

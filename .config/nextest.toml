@@ -4,7 +4,11 @@ retries = 3
 # Any test that runs longer than 30 seconds is considered hung.
 slow-timeout = { period = "30s", terminate-after = 1 }
 
-# The injection classifier is a 563 MB fp32 model; loading it in parallel test processes is slow.
+[test-groups.injection-guard]
+max-threads = 1
+
+# Nextest uses separate processes, which would compete for the same 563 MB model download.
 [[profile.default.overrides]]
 filter = "package(heimdall-injection-guard) | binary(injection_guard)"
+test-group = "injection-guard"
 slow-timeout = { period = "180s", terminate-after = 1 }
